@@ -1,0 +1,20 @@
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    ports: ["27017:27017"]
+    volumes: ["mongo_data:/data/db"]
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    ports: ["8000:8000"]
+    env_file: ./backend/.env
+    depends_on: [mongo]
+    volumes: ["./backend/storage:/app/storage"]
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    ports: ["5173:5173"]
+    depends_on: [backend]
+volumes:
+  mongo_data:

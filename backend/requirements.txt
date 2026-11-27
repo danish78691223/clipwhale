@@ -1,0 +1,11 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+pymongo==4.11.3
+pydantic-settings==2.8.1
+python-dotenv==1.0.1
+opencv-python-headless==4.11.0.86
+numpy==2.2.3
+scenedetect[opencv]==0.6.5
+faster-whisper==1.1.1
+yt-dlp==2025.3.31

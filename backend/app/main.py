@@ -1,0 +1,137 @@
+import os, uuid, shutil, threading, time, subprocess
+from pathlib import Path
+from typing import Optional
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, HttpUrl
+from .config import settings
+from .processor import process_video
+from .db import save_job, get_job, mongodb_available
+
+app = FastAPI(title="ClipWhale AI API", version="1.0.0", description="Automatically find and render short video highlights")
+origins = [x.strip() for x in settings.cors_origins.split(",") if x.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
+Path(settings.output_dir).mkdir(parents=True, exist_ok=True)
+app.mount("/media", StaticFiles(directory=settings.output_dir), name="media")
+JOBS = {}
+LOCK = threading.Lock()
+STREAMS = {}
+
+class UrlRequest(BaseModel):
+    url: str
+    clip_length: int = 30
+
+class StreamRequest(BaseModel):
+    url: str
+
+
+def update_job(job_id, **changes):
+    with LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            return
+        job.update(changes, updated_at=time.time())
+        save_job(job)
+
+def run_job(job_id, source, clip_length):
+    update_job(job_id, status="processing", progress=2, message="Preparing video")
+    try:
+        clips, duration = process_video(source, job_id, clip_length, lambda **kw: update_job(job_id, **kw))
+        update_job(job_id, status="completed", progress=100, message="Your clips are ready", clips=clips, duration=duration)
+    except Exception as exc:
+        update_job(job_id, status="failed", error=str(exc), message="Processing failed")
+    finally:
+        # Retain source for debugging only when configured; otherwise clean it up.
+        try: os.remove(source)
+        except OSError: pass
+
+def create_job(source, clip_length, label):
+    job_id = uuid.uuid4().hex[:12]
+    job = {"id": job_id, "status": "queued", "progress": 0, "message": "Queued", "clips": [], "source_name": label, "created_at": time.time(), "updated_at": time.time()}
+    with LOCK: JOBS[job_id] = job
+    save_job(job)
+    threading.Thread(target=run_job, args=(job_id, source, clip_length), daemon=True).start()
+    return job
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "service": "ClipWhale AI", "ffmpeg": shutil.which("ffmpeg") is not None, "mongodb": mongodb_available()}
+
+@app.post("/api/jobs/upload")
+async def upload_video(file: UploadFile = File(...), clip_length: int = Form(30)):
+    if clip_length not in (15, 30, 45, 60): raise HTTPException(400, "clip_length must be 15, 30, 45 or 60")
+    ext = Path(file.filename or "video.mp4").suffix.lower()
+    if ext not in (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"):
+        raise HTTPException(400, "Unsupported video format")
+    target = Path(settings.upload_dir) / f"{uuid.uuid4().hex}{ext}"
+    size = 0
+    try:
+        with target.open("wb") as out:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > settings.max_upload_mb * 1024 * 1024:
+                    raise HTTPException(413, f"Upload exceeds {settings.max_upload_mb} MB limit")
+                out.write(chunk)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+    return create_job(str(target), clip_length, file.filename)
+
+@app.post("/api/jobs/youtube")
+def youtube_video(req: UrlRequest):
+    if req.clip_length not in (15, 30, 45, 60): raise HTTPException(400, "clip_length must be 15, 30, 45 or 60")
+    if not req.url.startswith(("https://www.youtube.com/", "https://youtube.com/", "https://youtu.be/")):
+        raise HTTPException(400, "Enter a valid public YouTube URL")
+    source = str(Path(settings.upload_dir) / f"{uuid.uuid4().hex}.mp4")
+    try:
+        subprocess.run(["yt-dlp", "--no-playlist", "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b", "--merge-output-format", "mp4", "-o", source, req.url], check=True, capture_output=True, text=True, timeout=900)
+    except FileNotFoundError:
+        raise HTTPException(503, "yt-dlp is not installed. Install backend requirements first.")
+    except subprocess.CalledProcessError as e:
+        raise HTTPException(400, "Could not retrieve this video. Check URL, access permissions and platform restrictions.")
+    except subprocess.TimeoutExpired:
+        raise HTTPException(408, "Video retrieval timed out")
+    if not os.path.exists(source):
+        # yt-dlp may append an extension depending on the selected format.
+        matches = list(Path(settings.upload_dir).glob(Path(source).stem + "*"))
+        if matches: source = str(matches[0])
+    return create_job(source, req.clip_length, req.url)
+
+@app.get("/api/jobs/{job_id}")
+def job_status(job_id: str):
+    job = JOBS.get(job_id) or get_job(job_id)
+    if not job: raise HTTPException(404, "Job not found")
+    return job
+
+@app.post("/api/streams/start")
+def start_stream(req: StreamRequest):
+    if not req.url.startswith(("http://", "https://")):
+        raise HTTPException(400, "Stream URL must use HTTP or HTTPS")
+    stream_id = uuid.uuid4().hex[:12]
+    target = str(Path(settings.upload_dir) / f"stream-{stream_id}.mp4")
+    cmd = ["ffmpeg", "-y", "-i", req.url, "-c", "copy", "-f", "mp4", target]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise HTTPException(503, "FFmpeg is not installed")
+    STREAMS[stream_id] = {"process": proc, "path": target, "started_at": time.time(), "url": req.url}
+    return {"stream_id": stream_id, "status": "recording", "message": "Capture started. Stop capture to generate highlights."}
+
+@app.post("/api/streams/{stream_id}/stop")
+def stop_stream(stream_id: str, clip_length: int = 30):
+    stream = STREAMS.pop(stream_id, None)
+    if not stream: raise HTTPException(404, "Stream capture not found")
+    if clip_length not in (15, 30, 45, 60): raise HTTPException(400, "clip_length must be 15, 30, 45 or 60")
+    proc = stream["process"]
+    proc.terminate()
+    try: proc.wait(timeout=15)
+    except subprocess.TimeoutExpired: proc.kill()
+    if not os.path.exists(stream["path"]) or os.path.getsize(stream["path"]) < 1024:
+        raise HTTPException(400, "No usable stream recording was captured")
+    return create_job(stream["path"], clip_length, f"Live capture {stream_id}")
+
+@app.get("/api/streams")
+def active_streams():
+    return [{"stream_id": sid, "status": "recording", "started_at": s["started_at"]} for sid, s in STREAMS.items()]
