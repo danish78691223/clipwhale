@@ -78,7 +78,15 @@ def create_job(source, clip_length, label):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "ClipWhale AI", "ffmpeg": shutil.which("ffmpeg") is not None, "mongodb": mongodb_available()}
+    def version_of(command):
+        try:
+            result = subprocess.run([command, "--version"], capture_output=True, text=True, timeout=5)
+            return (result.stdout or result.stderr).splitlines()[0] if result.returncode == 0 else None
+        except Exception:
+            return None
+    return {"ok": True, "service": "ClipWhale AI", "ffmpeg": version_of("ffmpeg"),
+            "yt_dlp": version_of("yt-dlp"), "deno": version_of("deno"),
+            "mongodb": mongodb_available()}
 
 @app.post("/api/jobs/upload")
 async def upload_video(file: UploadFile = File(...), clip_length: int = Form(30)):
@@ -100,14 +108,8 @@ async def upload_video(file: UploadFile = File(...), clip_length: int = Form(30)
         raise
     return create_job(str(target), clip_length, file.filename)
 
-@app.post("/api/jobs/youtube")
-def youtube_video(req: UrlRequest):
-    if req.clip_length not in (15, 30, 45, 60):
-        raise HTTPException(400, "clip_length must be 15, 30, 45 or 60")
-    if not req.url.startswith(("https://www.youtube.com/", "https://youtube.com/", "https://youtu.be/")):
-        raise HTTPException(400, "Enter a valid public YouTube URL")
-
-    download_dir = Path(settings.upload_dir) / f"youtube-{uuid.uuid4().hex}"
+def run_youtube_job(job_id, url, clip_length):
+    download_dir = Path(settings.upload_dir) / f"youtube-{job_id}"
     download_dir.mkdir(parents=True, exist_ok=False)
     output_template = str(download_dir / "source.%(ext)s")
     command = [
@@ -116,39 +118,66 @@ def youtube_video(req: UrlRequest):
         "--extractor-retries", "3", "--socket-timeout", "30",
         "--js-runtimes", "deno", "--remote-components", "ejs:npm",
         "-f", "bv*+ba/b", "--merge-output-format", "mp4",
-        "-o", output_template, req.url
+        "-o", output_template, url
     ]
     try:
+        update_job(job_id, status="downloading", progress=3, message="Retrieving YouTube video")
         result = subprocess.run(command, capture_output=True, text=True, timeout=1800)
         if result.stdout:
-            print("[yt-dlp stdout]", result.stdout[-4000:])
+            print("[yt-dlp stdout]", result.stdout[-3000:])
         if result.returncode != 0:
             diagnostic = (result.stderr or result.stdout or "yt-dlp exited without an error message")[-2200:]
             print("[yt-dlp failed]", diagnostic)
-            shutil.rmtree(download_dir, ignore_errors=True)
             lowered = diagnostic.lower()
             if "sign in to confirm" in lowered or "not a bot" in lowered or "http error 403" in lowered:
-                detail = "YouTube is blocking requests from the hosting server (bot check/HTTP 403). Try another public video; this may require a permitted authenticated session or a different server IP."
+                detail = "YouTube is blocking requests from the hosting server (bot check/HTTP 403). Try another public video or upload a video file you are authorized to process."
             elif "private video" in lowered or "members-only" in lowered or "join this channel" in lowered:
                 detail = "This video is private or restricted. ClipWhale can process only videos the server is authorized to access."
             elif "unsupported url" in lowered:
                 detail = "This YouTube URL is not supported. Paste the full public video or Shorts URL."
             else:
                 detail = "YouTube download failed. Backend diagnostic: " + diagnostic[-900:]
-            raise HTTPException(400, detail)
-    except FileNotFoundError:
-        shutil.rmtree(download_dir, ignore_errors=True)
-        raise HTTPException(503, "yt-dlp is missing from the backend image. Redeploy the latest backend.")
-    except subprocess.TimeoutExpired:
-        shutil.rmtree(download_dir, ignore_errors=True)
-        raise HTTPException(408, "YouTube download timed out after 30 minutes. Try a shorter or lower-resolution source.")
+            update_job(job_id, status="failed", error=detail, message="Could not retrieve YouTube video")
+            return
 
-    candidates = [p for p in download_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
-    if not candidates:
+        candidates = [p for p in download_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
+        if not candidates:
+            update_job(job_id, status="failed", error="yt-dlp reported success but did not create a video file. Check Render logs.", message="YouTube download produced no file")
+            return
+        source = str(max(candidates, key=lambda p: p.stat().st_size))
+        update_job(job_id, status="processing", progress=8, message="YouTube video downloaded; analyzing highlights")
+        try:
+            clips, duration = process_video(source, job_id, clip_length, lambda **kw: update_job(job_id, **kw))
+            update_job(job_id, status="completed", progress=100, message="Your clips are ready", clips=clips, duration=duration)
+        except Exception as exc:
+            update_job(job_id, status="failed", error=str(exc), message="Video processing failed")
+        finally:
+            try: os.remove(source)
+            except OSError: pass
+    except FileNotFoundError:
+        update_job(job_id, status="failed", error="yt-dlp is missing from the backend image. Redeploy the latest Docker image.", message="YouTube downloader unavailable")
+    except subprocess.TimeoutExpired:
+        update_job(job_id, status="failed", error="YouTube download timed out after 30 minutes. Try a shorter or lower-resolution source.", message="YouTube download timed out")
+    except Exception as exc:
+        update_job(job_id, status="failed", error=str(exc), message="YouTube download failed")
+    finally:
         shutil.rmtree(download_dir, ignore_errors=True)
-        raise HTTPException(500, "yt-dlp reported success but did not create a video file. Check Render logs.")
-    source = str(max(candidates, key=lambda p: p.stat().st_size))
-    return create_job(source, req.clip_length, req.url)
+
+
+@app.post("/api/jobs/youtube")
+def youtube_video(req: UrlRequest):
+    if req.clip_length not in (15, 30, 45, 60):
+        raise HTTPException(400, "clip_length must be 15, 30, 45 or 60")
+    if not req.url.startswith(("https://www.youtube.com/", "https://youtube.com/", "https://youtu.be/")):
+        raise HTTPException(400, "Enter a valid public YouTube URL")
+    job_id = uuid.uuid4().hex[:12]
+    job = {"id": job_id, "status": "queued", "progress": 0, "message": "YouTube job queued",
+           "clips": [], "source_name": req.url, "created_at": time.time(), "updated_at": time.time()}
+    with LOCK:
+        JOBS[job_id] = job
+    save_job(job)
+    threading.Thread(target=run_youtube_job, args=(job_id, req.url, req.clip_length), daemon=True).start()
+    return job
 
 @app.get("/api/jobs/{job_id}")
 def job_status(job_id: str):
