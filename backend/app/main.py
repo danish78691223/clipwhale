@@ -156,3 +156,96 @@ def stop_stream(stream_id: str, clip_length: int = 30):
 @app.get("/api/streams")
 def active_streams():
     return [{"stream_id": sid, "status": "recording", "started_at": s["started_at"]} for sid, s in STREAMS.items()]
+
+# Resumable/chunked uploads: each HTTP request stays small so large videos
+# do not have to pass through one oversized multipart request.
+UPLOAD_SESSIONS = {}
+UPLOAD_LOCK = threading.Lock()
+CHUNK_DIR = Path(settings.upload_dir) / ".chunks"
+CHUNK_DIR.mkdir(parents=True, exist_ok=True)
+
+class UploadSessionRequest(BaseModel):
+    filename: str
+    file_size: int
+    clip_length: int = 30
+    total_chunks: int
+
+@app.post("/api/uploads/start")
+def start_chunked_upload(req: UploadSessionRequest):
+    if req.clip_length not in (15, 30, 45, 60):
+        raise HTTPException(400, "clip_length must be 15, 30, 45 or 60")
+    if req.file_size <= 0 or req.file_size > settings.max_upload_mb * 1024 * 1024:
+        raise HTTPException(413, f"File must be between 1 byte and {settings.max_upload_mb} MB")
+    ext = Path(req.filename).suffix.lower()
+    if ext not in (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"):
+        raise HTTPException(400, "Unsupported video format")
+    if req.total_chunks < 1 or req.total_chunks > 512:
+        raise HTTPException(400, "Invalid chunk count")
+    upload_id = uuid.uuid4().hex
+    folder = CHUNK_DIR / upload_id
+    folder.mkdir(parents=True, exist_ok=False)
+    with UPLOAD_LOCK:
+        UPLOAD_SESSIONS[upload_id] = {
+            "folder": str(folder), "filename": Path(req.filename).name,
+            "file_size": req.file_size, "clip_length": req.clip_length,
+            "total_chunks": req.total_chunks, "received": set(),
+            "created_at": time.time()
+        }
+    return {"upload_id": upload_id, "chunk_size": 8 * 1024 * 1024}
+
+@app.post("/api/uploads/{upload_id}/chunk")
+async def receive_upload_chunk(upload_id: str, chunk_index: int = Form(...), file: UploadFile = File(...)):
+    with UPLOAD_LOCK:
+        session = UPLOAD_SESSIONS.get(upload_id)
+    if not session:
+        raise HTTPException(404, "Upload session not found or expired")
+    if chunk_index < 0 or chunk_index >= session["total_chunks"]:
+        raise HTTPException(400, "Invalid chunk index")
+    target = Path(session["folder"]) / f"chunk-{chunk_index:06d}"
+    size = 0
+    try:
+        with target.open("wb") as out:
+            while data := await file.read(1024 * 1024):
+                size += len(data)
+                if size > 9 * 1024 * 1024:
+                    raise HTTPException(413, "Chunk exceeds 9 MB")
+                out.write(data)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+    with UPLOAD_LOCK:
+        current = UPLOAD_SESSIONS.get(upload_id)
+        if current:
+            current["received"].add(chunk_index)
+    return {"received": chunk_index, "bytes": size}
+
+@app.post("/api/uploads/{upload_id}/complete")
+def complete_chunked_upload(upload_id: str):
+    with UPLOAD_LOCK:
+        session = UPLOAD_SESSIONS.get(upload_id)
+    if not session:
+        raise HTTPException(404, "Upload session not found or expired")
+    missing = sorted(set(range(session["total_chunks"])) - session["received"])
+    if missing:
+        raise HTTPException(400, f"Missing upload chunks: {missing[:10]}")
+    ext = Path(session["filename"]).suffix.lower()
+    target = Path(settings.upload_dir) / f"{uuid.uuid4().hex}{ext}"
+    total = 0
+    try:
+        with target.open("wb") as output:
+            for index in range(session["total_chunks"]):
+                part = Path(session["folder"]) / f"chunk-{index:06d}"
+                with part.open("rb") as source:
+                    while data := source.read(1024 * 1024):
+                        total += len(data)
+                        output.write(data)
+        if total != session["file_size"]:
+            raise HTTPException(400, f"Upload size mismatch: expected {session['file_size']} bytes, received {total}")
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+    shutil.rmtree(session["folder"], ignore_errors=True)
+    with UPLOAD_LOCK:
+        UPLOAD_SESSIONS.pop(upload_id, None)
+    return create_job(str(target), session["clip_length"], session["filename"])
+
