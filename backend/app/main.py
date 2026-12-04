@@ -1,4 +1,4 @@
-import os, uuid, shutil, threading, time, subprocess
+import os, uuid, shutil, threading, time, subprocess, signal
 from pathlib import Path
 from typing import Optional
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
@@ -102,22 +102,52 @@ async def upload_video(file: UploadFile = File(...), clip_length: int = Form(30)
 
 @app.post("/api/jobs/youtube")
 def youtube_video(req: UrlRequest):
-    if req.clip_length not in (15, 30, 45, 60): raise HTTPException(400, "clip_length must be 15, 30, 45 or 60")
+    if req.clip_length not in (15, 30, 45, 60):
+        raise HTTPException(400, "clip_length must be 15, 30, 45 or 60")
     if not req.url.startswith(("https://www.youtube.com/", "https://youtube.com/", "https://youtu.be/")):
         raise HTTPException(400, "Enter a valid public YouTube URL")
-    source = str(Path(settings.upload_dir) / f"{uuid.uuid4().hex}.mp4")
+
+    download_dir = Path(settings.upload_dir) / f"youtube-{uuid.uuid4().hex}"
+    download_dir.mkdir(parents=True, exist_ok=False)
+    output_template = str(download_dir / "source.%(ext)s")
+    command = [
+        "yt-dlp", "--verbose", "--no-playlist",
+        "--retries", "3", "--fragment-retries", "3",
+        "--extractor-retries", "3", "--socket-timeout", "30",
+        "--js-runtimes", "deno", "--remote-components", "ejs:npm",
+        "-f", "bv*+ba/b", "--merge-output-format", "mp4",
+        "-o", output_template, req.url
+    ]
     try:
-        subprocess.run(["yt-dlp", "--no-playlist", "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b", "--merge-output-format", "mp4", "-o", source, req.url], check=True, capture_output=True, text=True, timeout=900)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+        if result.stdout:
+            print("[yt-dlp stdout]", result.stdout[-4000:])
+        if result.returncode != 0:
+            diagnostic = (result.stderr or result.stdout or "yt-dlp exited without an error message")[-2200:]
+            print("[yt-dlp failed]", diagnostic)
+            shutil.rmtree(download_dir, ignore_errors=True)
+            lowered = diagnostic.lower()
+            if "sign in to confirm" in lowered or "not a bot" in lowered or "http error 403" in lowered:
+                detail = "YouTube is blocking requests from the hosting server (bot check/HTTP 403). Try another public video; this may require a permitted authenticated session or a different server IP."
+            elif "private video" in lowered or "members-only" in lowered or "join this channel" in lowered:
+                detail = "This video is private or restricted. ClipWhale can process only videos the server is authorized to access."
+            elif "unsupported url" in lowered:
+                detail = "This YouTube URL is not supported. Paste the full public video or Shorts URL."
+            else:
+                detail = "YouTube download failed. Backend diagnostic: " + diagnostic[-900:]
+            raise HTTPException(400, detail)
     except FileNotFoundError:
-        raise HTTPException(503, "yt-dlp is not installed. Install backend requirements first.")
-    except subprocess.CalledProcessError as e:
-        raise HTTPException(400, "Could not retrieve this video. Check URL, access permissions and platform restrictions.")
+        shutil.rmtree(download_dir, ignore_errors=True)
+        raise HTTPException(503, "yt-dlp is missing from the backend image. Redeploy the latest backend.")
     except subprocess.TimeoutExpired:
-        raise HTTPException(408, "Video retrieval timed out")
-    if not os.path.exists(source):
-        # yt-dlp may append an extension depending on the selected format.
-        matches = list(Path(settings.upload_dir).glob(Path(source).stem + "*"))
-        if matches: source = str(matches[0])
+        shutil.rmtree(download_dir, ignore_errors=True)
+        raise HTTPException(408, "YouTube download timed out after 30 minutes. Try a shorter or lower-resolution source.")
+
+    candidates = [p for p in download_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
+    if not candidates:
+        shutil.rmtree(download_dir, ignore_errors=True)
+        raise HTTPException(500, "yt-dlp reported success but did not create a video file. Check Render logs.")
+    source = str(max(candidates, key=lambda p: p.stat().st_size))
     return create_job(source, req.clip_length, req.url)
 
 @app.get("/api/jobs/{job_id}")
@@ -130,28 +160,83 @@ def job_status(job_id: str):
 def start_stream(req: StreamRequest):
     if not req.url.startswith(("http://", "https://")):
         raise HTTPException(400, "Stream URL must use HTTP or HTTPS")
+
+    input_url = req.url
+    # Resolve supported platform watch pages (including YouTube Live) into a
+    # temporary media URL. Direct HLS/DASH/RTMP URLs can go straight to FFmpeg.
+    if any(host in req.url.lower() for host in ("youtube.com/", "youtu.be/", "twitch.tv/")):
+        try:
+            resolved = subprocess.run(
+                ["yt-dlp", "--no-warnings", "--no-playlist", "--js-runtimes", "deno",
+                 "--remote-components", "ejs:npm", "-f", "best", "-g", req.url],
+                capture_output=True, text=True, timeout=90
+            )
+            if resolved.returncode != 0 or not resolved.stdout.strip():
+                diagnostic = (resolved.stderr or "No media stream URL was returned")[-1200:]
+                print("[live stream resolver failed]", diagnostic)
+                raise HTTPException(400, "Could not resolve this live page into a playable stream. It may be offline, private, or blocked by the platform.")
+            input_url = resolved.stdout.strip().splitlines()[0]
+        except FileNotFoundError:
+            raise HTTPException(503, "yt-dlp is missing from the backend image")
+        except subprocess.TimeoutExpired:
+            raise HTTPException(408, "Live stream URL resolution timed out")
+
     stream_id = uuid.uuid4().hex[:12]
-    target = str(Path(settings.upload_dir) / f"stream-{stream_id}.mp4")
-    cmd = ["ffmpeg", "-y", "-i", req.url, "-c", "copy", "-f", "mp4", target]
+    target = str(Path(settings.upload_dir) / f"stream-{stream_id}.mkv")
+    log_path = str(Path(settings.upload_dir) / f"stream-{stream_id}.log")
+    log_file = open(log_path, "w", encoding="utf-8")
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-i", input_url,
+           "-map", "0", "-c", "copy", "-f", "matroska", target]
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log_file)
     except FileNotFoundError:
+        log_file.close()
         raise HTTPException(503, "FFmpeg is not installed")
-    STREAMS[stream_id] = {"process": proc, "path": target, "started_at": time.time(), "url": req.url}
-    return {"stream_id": stream_id, "status": "recording", "message": "Capture started. Stop capture to generate highlights."}
+    STREAMS[stream_id] = {
+        "process": proc, "path": target, "log_path": log_path,
+        "log_file": log_file, "started_at": time.time(), "url": req.url
+    }
+    time.sleep(1)
+    if proc.poll() is not None:
+        log_file.flush()
+        log_file.close()
+        try:
+            diagnostic = Path(log_path).read_text(encoding="utf-8", errors="replace")[-1200:]
+        except OSError:
+            diagnostic = "FFmpeg exited before recording began"
+        STREAMS.pop(stream_id, None)
+        raise HTTPException(400, "Live stream could not start: " + (diagnostic or "FFmpeg could not open the stream"))
+    return {"stream_id": stream_id, "status": "recording", "message": "Recording started. Stop capture after the moments you want to clip."}
 
 @app.post("/api/streams/{stream_id}/stop")
 def stop_stream(stream_id: str, clip_length: int = 30):
     stream = STREAMS.pop(stream_id, None)
-    if not stream: raise HTTPException(404, "Stream capture not found")
-    if clip_length not in (15, 30, 45, 60): raise HTTPException(400, "clip_length must be 15, 30, 45 or 60")
+    if not stream:
+        raise HTTPException(404, "Stream capture not found")
+    if clip_length not in (15, 30, 45, 60):
+        raise HTTPException(400, "clip_length must be 15, 30, 45 or 60")
     proc = stream["process"]
-    proc.terminate()
-    try: proc.wait(timeout=15)
-    except subprocess.TimeoutExpired: proc.kill()
-    if not os.path.exists(stream["path"]) or os.path.getsize(stream["path"]) < 1024:
-        raise HTTPException(400, "No usable stream recording was captured")
-    return create_job(stream["path"], clip_length, f"Live capture {stream_id}")
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try: proc.wait(timeout=10)
+            except subprocess.TimeoutExpired: proc.kill()
+    try:
+        stream["log_file"].flush()
+        stream["log_file"].close()
+    except Exception:
+        pass
+    target = stream["path"]
+    if not os.path.exists(target) or os.path.getsize(target) < 1024:
+        try:
+            diagnostic = Path(stream["log_path"]).read_text(encoding="utf-8", errors="replace")[-1200:]
+        except OSError:
+            diagnostic = ""
+        raise HTTPException(400, "No usable recording was captured. " + diagnostic)
+    return create_job(target, clip_length, f"Live capture {stream_id}")
 
 @app.get("/api/streams")
 def active_streams():
