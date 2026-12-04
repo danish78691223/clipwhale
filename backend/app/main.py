@@ -10,8 +10,29 @@ from .processor import process_video
 from .db import save_job, get_job, mongodb_available
 
 app = FastAPI(title="ClipWhale AI API", version="1.0.0", description="Automatically find and render short video highlights")
-origins = [x.strip() for x in settings.cors_origins.split(",") if x.strip()]
-app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+# Normalize configured origins (a trailing slash makes an otherwise-correct
+# origin fail the browser's exact Origin comparison) and always allow the
+# production Vercel frontend.
+origins = {
+    origin.strip().rstrip("/")
+    for origin in settings.cors_origins.split(",")
+    if origin.strip()
+}
+origins.update({
+    "https://clipwhale.vercel.app",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+})
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=sorted(origins),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    max_age=86400,
+)
+
 Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
 Path(settings.output_dir).mkdir(parents=True, exist_ok=True)
 app.mount("/media", StaticFiles(directory=settings.output_dir), name="media")
