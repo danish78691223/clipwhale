@@ -34,10 +34,44 @@ export default function App() {
     catch (e) { setError(e.response?.data?.detail || e.message || 'Something went wrong') }
     finally { setBusy(false) }
   }
-  const upload = () => {
+  const upload = async () => {
     if (!file) return setError('Please choose a video first.')
-    const form = new FormData(); form.append('file', file); form.append('clip_length', clipLength)
-    return submit(() => api.post('/api/jobs/upload', form, {headers:{'Content-Type':'multipart/form-data'}}))
+    setBusy(true); setError(''); setJob(null); setSelected(null)
+    try {
+      const chunkSize = 8 * 1024 * 1024
+      const totalChunks = Math.ceil(file.size / chunkSize)
+      const { data: session } = await api.post('/api/uploads/start', {
+        filename: file.name,
+        file_size: file.size,
+        clip_length: clipLength,
+        total_chunks: totalChunks
+      }, { timeout: 30000 })
+
+      for (let index = 0; index < totalChunks; index++) {
+        const part = file.slice(index * chunkSize, Math.min(file.size, (index + 1) * chunkSize))
+        const form = new FormData()
+        form.append('chunk_index', String(index))
+        form.append('file', part, file.name + '.part')
+        let uploaded = false
+        let lastError
+        for (let attempt = 1; attempt <= 3 && !uploaded; attempt++) {
+          try {
+            await api.post(`/api/uploads/${session.upload_id}/chunk`, form, { timeout: 120000 })
+            uploaded = true
+          } catch (err) {
+            lastError = err
+            if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 1200 * attempt))
+          }
+        }
+        if (!uploaded) throw lastError
+      }
+      const { data } = await api.post(`/api/uploads/${session.upload_id}/complete`, {}, { timeout: 120000 })
+      setJob(data)
+    } catch (e) {
+      setError(e.response?.data?.detail || e.message || 'Video upload failed. Please retry.')
+    } finally {
+      setBusy(false)
+    }
   }
   const fromYoutube = () => {
     if (!youtube.trim()) return setError('Paste a YouTube URL first.')
