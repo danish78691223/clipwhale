@@ -3,12 +3,11 @@ FROM python:3.11-slim
 # FFmpeg handles recording, probing and vertical clip rendering.
 # Deno + yt-dlp-ejs are required by current YouTube JS challenge handling.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg curl unzip ca-certificates \
+    ffmpeg curl unzip ca-certificates nodejs npm \
     && rm -rf /var/lib/apt/lists/*
 
 ENV DENO_INSTALL=/usr/local
-RUN curl -fsSL https://deno.land/install.sh | sh \
-    && ln -sf /usr/local/bin/deno /usr/local/bin/deno
+RUN curl -fsSL https://deno.land/install.sh | sh
 
 WORKDIR /app
 COPY requirements.txt .
